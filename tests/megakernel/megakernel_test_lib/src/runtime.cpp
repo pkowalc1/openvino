@@ -12,9 +12,10 @@
 
 namespace {
 constexpr const char* kernel_source = R"CLC(
-__kernel void add_relu(__global const float* left, __global const float* right, __global float* output) {
+__kernel void add_relu(__global const float* left, __global const float* right, __global float* output,
+                       __global const float* threshold) {
     size_t index = get_global_id(0);
-    output[index] = fmax(left[index] + right[index], 0.0f);
+    output[index] = fmax(left[index] + right[index], threshold[0]);
 }
 )CLC";
 }
@@ -24,7 +25,11 @@ TestRuntime::~TestRuntime() {
     Destroy();
 }
 
-TErrorcode TestRuntime::Init(const IConstantParams*, const IPlatformParams* params) {
+TErrorcode TestRuntime::Init(const void* weights, size_t weightsSize, const IPlatformParams* params) {
+    // weights.bin holds one f32: the lower clamp of the sum (0 gives Relu).
+    if (!weights || weightsSize != sizeof(float))
+        return CL_INVALID_VALUE;
+    threshold = weights;
     const auto* platform_params = static_cast<const mk::OCLPlatformParams*>(params);
     queue = platform_params->stream;
     cl_platform_id platform = nullptr;
@@ -56,19 +61,17 @@ TErrorcode TestRuntime::Init(const IConstantParams*, const IPlatformParams* para
     return status;
 }
 
-TErrorcode TestRuntime::Execute(const IRuntimeParams* params) {
-    const auto* io = static_cast<const RuntimeParamsImpl*>(params);
-    cl_int status = set_pointer(kernel, 0, io->left);
-    if (status != CL_SUCCESS)
-        return status;
-    status = set_pointer(kernel, 1, io->right);
-    if (status != CL_SUCCESS)
-        return status;
-    status = set_pointer(kernel, 2, io->output);
-    if (status != CL_SUCCESS)
-        return status;
-    status = clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &io->count, nullptr, 0, nullptr, nullptr);
-    return status;
+TErrorcode TestRuntime::Execute(void** inputs, size_t numInputs, void** outputs, size_t numOutputs) {
+    if (numInputs != 2 || numOutputs != 1)
+        return CL_INVALID_VALUE;
+    const void* arguments[] = {inputs[0], inputs[1], outputs[0], threshold};
+    for (cl_uint index = 0; index < 4; ++index) {
+        const cl_int status = set_pointer(kernel, index, arguments[index]);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+    const size_t count = 32;
+    return clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &count, nullptr, 0, nullptr, nullptr);
 }
 
 TErrorcode TestRuntime::Destroy() {

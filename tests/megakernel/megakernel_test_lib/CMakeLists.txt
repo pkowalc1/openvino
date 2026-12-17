@@ -10,3 +10,9 @@ target_include_directories(megakernel_test_lib PUBLIC
     "${CMAKE_SOURCE_DIR}/src/plugins/intel_gpu/src/megakernel")
 target_compile_definitions(megakernel_test_lib PUBLIC CL_TARGET_OPENCL_VERSION=300)
 target_link_libraries(megakernel_test_lib PRIVATE OpenCL::OpenCL)
+
+# The package: manifest.json, libmegakernel.so and weights.bin (written by the test).
+set_target_properties(megakernel_test_lib PROPERTIES
+    OUTPUT_NAME megakernel
+    LIBRARY_OUTPUT_DIRECTORY "${MEGAKERNEL_TEST_PACKAGE_DIR}")
+configure_file(manifest.json "${MEGAKERNEL_TEST_PACKAGE_DIR}/manifest.json" COPYONLY)

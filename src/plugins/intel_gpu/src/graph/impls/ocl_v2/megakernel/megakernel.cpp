@@ -6,20 +6,23 @@
 
 #include <CL/cl.h>
 #include <CL/cl_ext.h>
+#include <dlfcn.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "../primitive_ocl_base.hpp"
-#include "iMegakernelRuntime.h"
-#include "iOVIntegration.h"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/primitives/megakernel.hpp"
 #include "intel_gpu/runtime/memory.hpp"
 #include "megakernel_inst.h"
+#include "megakernel_interface/iMegakernelRuntime.h"
 #include "ocl/ocl_engine.hpp"
 #include "ocl/ocl_event.hpp"
 #include "ocl/ocl_stream.hpp"
@@ -31,6 +34,17 @@ using cldnn::ocl::ocl_event;
 using cldnn::ocl::ocl_stream;
 
 namespace {
+
+struct LibraryCloser {
+    void operator()(void* library) const {
+        dlclose(library);
+    }
+};
+
+void* usm_pointer(const cldnn::memory& mem) {
+    OPENVINO_ASSERT(cldnn::memory_capabilities::is_usm_type(mem.get_allocation_type()), "[MegaKernel] requires USM allocations");
+    return mem.buffer_ptr();
+}
 
 // ---------------------------------------------------------------------------
 // MegaKernelFastImpl
@@ -71,21 +85,49 @@ public:
             return;
         }
 
-        megakernelRuntime_ = CreateMegaKernelPOCRuntime();
-        auto& eng = cldnn::downcast<cldnn::ocl::ocl_engine>(instance.get_network().get_engine());
-        cl_context ctx = eng.get_cl_context().get();
-        cl_device_id dl_device = eng.get_cl_device().get();
-        cl_command_queue queue = cldnn::downcast<cldnn::ocl::ocl_stream>(instance.get_network().get_stream()).get_cl_queue().get();
+        const auto& package_bytes = instance.get_typed_desc<cldnn::megakernel>()->attrs.params;
+        const std::string package(package_bytes.begin(), package_bytes.end());
 
-        auto params = mk::GetMegaKernelConstantParams(&instance);
+        const std::string library_path = package + "/libmegakernel.so";
+        std::unique_ptr<void, LibraryCloser> library(dlopen(library_path.c_str(), RTLD_NOW | RTLD_LOCAL));
+        OPENVINO_ASSERT(library, "[MegaKernel] cannot load ", library_path, ": ", dlerror());
+        const auto create = reinterpret_cast<decltype(&CreateMegaKernelPOCRuntime)>(dlsym(library.get(), "CreateMegaKernelPOCRuntime"));
+        const auto destroy = reinterpret_cast<decltype(&DestroyMegaKernelPOCRuntime)>(dlsym(library.get(), "DestroyMegaKernelPOCRuntime"));
+        OPENVINO_ASSERT(create && destroy, "[MegaKernel] ", library_path, " does not export the runtime factory");
+
+        auto& eng = cldnn::downcast<cldnn::ocl::ocl_engine>(instance.get_network().get_engine());
+        auto& stream = cldnn::downcast<cldnn::ocl::ocl_stream>(instance.get_network().get_stream());
+
+        const std::string weights_path = package + "/weights.bin";
+        std::ifstream file(weights_path, std::ios::binary | std::ios::ate);
+        OPENVINO_ASSERT(file, "[MegaKernel] cannot open ", weights_path);
+        const auto file_size = static_cast<std::streamoff>(file.tellg());
+        OPENVINO_ASSERT(file_size > 0, "[MegaKernel] ", weights_path, " is empty");
+        std::vector<char> bytes(static_cast<size_t>(file_size));
+        file.seekg(0);
+        OPENVINO_ASSERT(file.read(bytes.data(), file_size), "[MegaKernel] cannot read ", weights_path);
+        const cldnn::layout weights_layout{ov::PartialShape{static_cast<int64_t>(bytes.size())}, cldnn::data_types::u8, cldnn::format::bfyx};
+        auto weights = eng.allocate_memory(weights_layout, cldnn::allocation_type::usm_device, false);
+        weights->copy_from(stream, bytes.data(), true);
 
         // Specific to OpenCL platform, but will have to be generalized to any plaform supported by megakernel runtime.
         mk::OCLPlatformParams platformParams{};
-        platformParams.context = ctx;
-        platformParams.deviceId = dl_device;
-        platformParams.stream = queue;
-        mk::TErrorcode rc = megakernelRuntime_->Init(params.get(), &platformParams);
-        OPENVINO_ASSERT(rc == 0, "[MegaKernel] runtime Init failed: ", rc);
+        platformParams.context = eng.get_cl_context().get();
+        platformParams.deviceId = eng.get_cl_device().get();
+        platformParams.stream = stream.get_cl_queue().get();
+
+        mk::IMegakernelRuntime* runtime = create();
+        OPENVINO_ASSERT(runtime != nullptr, "[MegaKernel] ", library_path, " failed to create the runtime");
+        const mk::TErrorcode rc = runtime->Init(weights->buffer_ptr(), bytes.size(), &platformParams);
+        if (rc != 0) {
+            destroy(runtime);
+            OPENVINO_THROW("[MegaKernel] runtime Init failed: ", rc);
+        }
+
+        library_ = std::move(library);
+        weights_ = std::move(weights);
+        destroyRuntime_ = destroy;
+        megakernelRuntime_ = runtime;
     }
 
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
@@ -98,8 +140,13 @@ public:
         for (auto& e : events)
             strm.wait_for_events({e});  // inputs ready before we read them
 
-        auto params = mk::GetMegaKernelRuntimeParams(&instance);
-        mk::TErrorcode rc = megakernelRuntime_->Execute(params.get());
+        std::vector<void*> inputs;
+        for (size_t i = 0; i < instance.inputs_memory_count(); ++i)
+            inputs.push_back(usm_pointer(instance.input_memory(i)));
+        std::vector<void*> outputs;
+        for (size_t i = 0; i < instance.outputs_memory_count(); ++i)
+            outputs.push_back(usm_pointer(instance.output_memory(i)));
+        mk::TErrorcode rc = megakernelRuntime_->Execute(inputs.data(), inputs.size(), outputs.data(), outputs.size());
         OPENVINO_ASSERT(rc == 0, "[MegaKernel] runtime Execute failed: ", rc);
 
         cl_event marker;
@@ -109,12 +156,15 @@ public:
 
     ~MegaKernelFastImpl() override {
         if (megakernelRuntime_)
-            DestroyMegaKernelPOCRuntime(megakernelRuntime_);
+            destroyRuntime_(megakernelRuntime_);
         megakernelRuntime_ = nullptr;
     }
 
 private:
     std::mutex mu_;
+    std::unique_ptr<void, LibraryCloser> library_;
+    cldnn::memory::ptr weights_;
+    decltype(&DestroyMegaKernelPOCRuntime) destroyRuntime_ = nullptr;
     mk::IMegakernelRuntime* megakernelRuntime_ = nullptr;
 };
 

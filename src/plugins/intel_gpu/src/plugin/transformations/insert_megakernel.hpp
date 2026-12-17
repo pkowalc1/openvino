@@ -8,7 +8,7 @@
 
 namespace ov::intel_gpu {
 
-/// Replaces all 28 transformer-decoder layers of Qwen3-0.6B
+/// Fuses the subgraph described by the manifest of the OV_MEGAKERNEL_PACKAGE directory into one MegaKernel op.
 class InsertMegaKernel : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("InsertMegaKernel");

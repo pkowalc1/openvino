@@ -31,8 +31,8 @@ struct MegaKernelOutput {
     bool operator==(const MegaKernelOutput& o) const { return type == o.type && shape == o.shape; }
 };
 
-/// Everything model-specific about a MegaKernel op, set by the megakernel's transformation.
-/// The plugin only interprets `outputs`; `params` is an opaque blob handed to the megakernel library as-is.
+/// Everything model-specific about a MegaKernel op, read from the megakernel package.
+/// `params` holds the package directory path.
 struct MegaKernelAttrs {
     std::vector<MegaKernelOutput> outputs;
     std::vector<uint8_t> params;

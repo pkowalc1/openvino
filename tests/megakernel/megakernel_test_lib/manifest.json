@@ -1,0 +1,9 @@
+{
+    "inputs": [
+        {"node": "test_megakernel_add", "port": 0, "type": "f32", "shape": [1, 1, 1, 32]},
+        {"node": "test_megakernel_add", "port": 1, "type": "f32", "shape": [1, 1, 1, 32]}
+    ],
+    "outputs": [
+        {"node": "test_megakernel_relu", "port": 0, "type": "f32", "shape": [1, 1, 1, 32]}
+    ]
+}

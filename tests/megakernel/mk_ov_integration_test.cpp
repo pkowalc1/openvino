@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
+#include <string>
 #include <vector>
 
 #include "openvino/openvino.hpp"
@@ -13,7 +15,6 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/runtime/properties.hpp"
-#include "megakernel_test_lib/mk_lib_api.h"
 
 namespace {
 void set_megakernel_disabled(const char* value) {
@@ -57,7 +58,16 @@ private:
 
 ov::CompiledModel compile(ov::Core& core, bool disable, bool matching = true) {
     DisableMegakernel scoped_disable(disable);
+    setenv("OV_MEGAKERNEL_PACKAGE", MEGAKERNEL_TEST_PACKAGE_DIR, 1);
     return core.compile_model(make_model(matching), "GPU", ov::hint::inference_precision(ov::element::f32));
+}
+
+// The test runtime clamps the sum from below with the single f32 stored in weights.bin.
+void write_weights(float threshold) {
+    std::ofstream file(std::string(MEGAKERNEL_TEST_PACKAGE_DIR) + "/weights.bin", std::ios::binary);
+    file.write(reinterpret_cast<const char*>(&threshold), sizeof(threshold));
+    file.close();
+    ASSERT_TRUE(file.good());
 }
 
 std::vector<float> infer(ov::CompiledModel& model, int iteration) {
@@ -75,6 +85,7 @@ std::vector<float> infer(ov::CompiledModel& model, int iteration) {
 }
 
 TEST(MegaKernelIntegration, MatchesUnfusedGpuAndRunsBackend) {
+    write_weights(0.0f);
     ov::Core core;
     auto baseline = compile(core, true);
     auto fused = compile(core, false);
@@ -87,5 +98,17 @@ TEST(MegaKernelIntegration, MatchesUnfusedGpuAndRunsBackend) {
             const auto sum = static_cast<int>(index) - 16 + iteration + static_cast<int>(index % 5) - 2;
             EXPECT_FLOAT_EQ(actual[index], std::max(0.0f, static_cast<float>(sum)));
         }
+    }
+}
+
+TEST(MegaKernelIntegration, UsesPackageWeights) {
+    write_weights(3.0f);
+    ov::Core core;
+    auto fused = compile(core, false);
+    const auto actual = infer(fused, 0);
+    ASSERT_EQ(actual.size(), 32u);
+    for (size_t index = 0; index < actual.size(); ++index) {
+        const auto sum = static_cast<int>(index) - 16 + static_cast<int>(index % 5) - 2;
+        EXPECT_FLOAT_EQ(actual[index], std::max(3.0f, static_cast<float>(sum))) << "index " << index;
     }
 }

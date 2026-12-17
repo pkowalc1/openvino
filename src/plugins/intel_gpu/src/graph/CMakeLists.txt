@@ -158,9 +158,10 @@ target_sources(${TARGET_NAME} PRIVATE
     megakernel_inst.cpp
     registry/megakernel_impls.cpp
     ${MAIN_DIR}/src/plugin/transformations/insert_megakernel.cpp
-    ${MAIN_DIR}/src/plugin/transformations/op/megakernel.cpp
-    ${MEGAKERNEL_TRANSFORMATION_SOURCES})
+    ${MAIN_DIR}/src/plugin/transformations/op/megakernel.cpp)
 target_compile_definitions(${TARGET_NAME} PRIVATE ${MEGAKERNEL_GRAPH_COMPILE_DEFINITIONS})
+target_include_directories(${TARGET_NAME} PRIVATE ${MEGAKERNEL_GRAPH_INCLUDE_DIRS})
+target_link_libraries(${TARGET_NAME} PRIVATE ${MEGAKERNEL_LINK_LIBRARIES})
 
 ov_build_target_faster(${TARGET_NAME} PCH)
 
