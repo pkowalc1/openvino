@@ -7,11 +7,13 @@
 #include <CL/cl.h>
 #include <CL/cl_ext.h>
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,10 +37,51 @@ using cldnn::ocl::ocl_stream;
 
 namespace {
 
-struct LibraryCloser {
-    void operator()(void* library) const {
-        dlclose(library);
+// A shared library loaded from memory through an anonymous file.
+class MemoryLibrary {
+public:
+    explicit MemoryLibrary(const std::vector<uint8_t>& bytes) : fd_(memfd_create("libmegakernel.so", MFD_CLOEXEC)) {
+        OPENVINO_ASSERT(fd_ >= 0, "[MegaKernel] memfd_create failed: ", std::strerror(errno));
+        size_t written = 0;
+        while (written < bytes.size()) {
+            const auto count = write(fd_, bytes.data() + written, bytes.size() - written);
+            if (count <= 0) {
+                break;
+            }
+            written += static_cast<size_t>(count);
+        }
+        const bool complete = written == bytes.size();
+        handle_ = complete ? dlopen(path().c_str(), RTLD_NOW | RTLD_LOCAL) : nullptr;
+        if (!handle_) {
+            const std::string error = complete ? dlerror() : std::strerror(errno);
+            close(fd_);
+            OPENVINO_THROW("[MegaKernel] cannot load the package library: ", error);
+        }
     }
+    MemoryLibrary(const MemoryLibrary&) = delete;
+    MemoryLibrary& operator=(const MemoryLibrary&) = delete;
+
+    ~MemoryLibrary() {
+        dlclose(handle_);
+        // glibc finds a loaded library by its path, so a library that stays loaded must keep its descriptor number.
+        if (void* loaded = dlopen(path().c_str(), RTLD_NOLOAD | RTLD_LAZY)) {
+            dlclose(loaded);
+        } else {
+            close(fd_);
+        }
+    }
+
+    void* symbol(const char* name) const {
+        return dlsym(handle_, name);
+    }
+
+private:
+    std::string path() const {
+        return "/proc/self/fd/" + std::to_string(fd_);
+    }
+
+    int fd_;
+    void* handle_ = nullptr;
 };
 
 void* usm_pointer(const cldnn::memory& mem) {
@@ -85,30 +128,15 @@ public:
             return;
         }
 
-        const auto& package_bytes = instance.get_typed_desc<cldnn::megakernel>()->attrs.params;
-        const std::string package(package_bytes.begin(), package_bytes.end());
-
-        const std::string library_path = package + "/libmegakernel.so";
-        std::unique_ptr<void, LibraryCloser> library(dlopen(library_path.c_str(), RTLD_NOW | RTLD_LOCAL));
-        OPENVINO_ASSERT(library, "[MegaKernel] cannot load ", library_path, ": ", dlerror());
-        const auto create = reinterpret_cast<decltype(&CreateMegaKernelPOCRuntime)>(dlsym(library.get(), "CreateMegaKernelPOCRuntime"));
-        const auto destroy = reinterpret_cast<decltype(&DestroyMegaKernelPOCRuntime)>(dlsym(library.get(), "DestroyMegaKernelPOCRuntime"));
-        OPENVINO_ASSERT(create && destroy, "[MegaKernel] ", library_path, " does not export the runtime factory");
+        auto library = std::make_unique<MemoryLibrary>(instance.get_typed_desc<cldnn::megakernel>()->attrs.params);
+        const auto create = reinterpret_cast<decltype(&CreateMegaKernelPOCRuntime)>(library->symbol("CreateMegaKernelPOCRuntime"));
+        const auto destroy = reinterpret_cast<decltype(&DestroyMegaKernelPOCRuntime)>(library->symbol("DestroyMegaKernelPOCRuntime"));
+        OPENVINO_ASSERT(create && destroy, "[MegaKernel] the package library does not export the runtime factory");
 
         auto& eng = cldnn::downcast<cldnn::ocl::ocl_engine>(instance.get_network().get_engine());
         auto& stream = cldnn::downcast<cldnn::ocl::ocl_stream>(instance.get_network().get_stream());
 
-        const std::string weights_path = package + "/weights.bin";
-        std::ifstream file(weights_path, std::ios::binary | std::ios::ate);
-        OPENVINO_ASSERT(file, "[MegaKernel] cannot open ", weights_path);
-        const auto file_size = static_cast<std::streamoff>(file.tellg());
-        OPENVINO_ASSERT(file_size > 0, "[MegaKernel] ", weights_path, " is empty");
-        std::vector<char> bytes(static_cast<size_t>(file_size));
-        file.seekg(0);
-        OPENVINO_ASSERT(file.read(bytes.data(), file_size), "[MegaKernel] cannot read ", weights_path);
-        const cldnn::layout weights_layout{ov::PartialShape{static_cast<int64_t>(bytes.size())}, cldnn::data_types::u8, cldnn::format::bfyx};
-        auto weights = eng.allocate_memory(weights_layout, cldnn::allocation_type::usm_device, false);
-        weights->copy_from(stream, bytes.data(), true);
+        const auto& weights = instance.input_memory(instance.inputs_memory_count() - 1);
 
         // Specific to OpenCL platform, but will have to be generalized to any plaform supported by megakernel runtime.
         mk::OCLPlatformParams platformParams{};
@@ -117,15 +145,14 @@ public:
         platformParams.stream = stream.get_cl_queue().get();
 
         mk::IMegakernelRuntime* runtime = create();
-        OPENVINO_ASSERT(runtime != nullptr, "[MegaKernel] ", library_path, " failed to create the runtime");
-        const mk::TErrorcode rc = runtime->Init(weights->buffer_ptr(), bytes.size(), &platformParams);
+        OPENVINO_ASSERT(runtime != nullptr, "[MegaKernel] the package library failed to create the runtime");
+        const mk::TErrorcode rc = runtime->Init(usm_pointer(weights), weights.size(), &platformParams);
         if (rc != 0) {
             destroy(runtime);
             OPENVINO_THROW("[MegaKernel] runtime Init failed: ", rc);
         }
 
         library_ = std::move(library);
-        weights_ = std::move(weights);
         destroyRuntime_ = destroy;
         megakernelRuntime_ = runtime;
     }
@@ -140,8 +167,9 @@ public:
         for (auto& e : events)
             strm.wait_for_events({e});  // inputs ready before we read them
 
+        // The last input is the weights, which the runtime got in Init.
         std::vector<void*> inputs;
-        for (size_t i = 0; i < instance.inputs_memory_count(); ++i)
+        for (size_t i = 0; i + 1 < instance.inputs_memory_count(); ++i)
             inputs.push_back(usm_pointer(instance.input_memory(i)));
         std::vector<void*> outputs;
         for (size_t i = 0; i < instance.outputs_memory_count(); ++i)
@@ -162,8 +190,7 @@ public:
 
 private:
     std::mutex mu_;
-    std::unique_ptr<void, LibraryCloser> library_;
-    cldnn::memory::ptr weights_;
+    std::unique_ptr<MemoryLibrary> library_;
     decltype(&DestroyMegaKernelPOCRuntime) destroyRuntime_ = nullptr;
     mk::IMegakernelRuntime* megakernelRuntime_ = nullptr;
 };

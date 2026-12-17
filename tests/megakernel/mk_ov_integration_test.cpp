@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -17,57 +18,33 @@
 #include "openvino/runtime/properties.hpp"
 
 namespace {
-void set_megakernel_disabled(const char* value) {
-#ifdef _WIN32
-    _putenv_s("OV_MEGAKERNEL_DISABLE", value ? value : "");
-#else
-    if (value)
-        setenv("OV_MEGAKERNEL_DISABLE", value, 1);
-    else
-        unsetenv("OV_MEGAKERNEL_DISABLE");
-#endif
-}
-
-std::shared_ptr<ov::Model> make_model(bool matching = true) {
+// What the test runtime computes with a zero threshold.
+std::shared_ptr<ov::Model> make_reference_model() {
     auto left = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 1, 32});
     auto right = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 1, 32});
     auto add = std::make_shared<ov::op::v1::Add>(left, right);
-    add->set_friendly_name(matching ? "test_megakernel_add" : "other_add");
     auto relu = std::make_shared<ov::op::v0::Relu>(add);
-    relu->set_friendly_name("test_megakernel_relu");
     return std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{left, right});
 }
 
-class DisableMegakernel {
-public:
-    explicit DisableMegakernel(bool disable) {
-        const char* current = std::getenv("OV_MEGAKERNEL_DISABLE");
-        if (current) {
-            existed = true;
-            value = current;
-        }
-        set_megakernel_disabled(disable ? "1" : "0");
-    }
-    ~DisableMegakernel() {
-        set_megakernel_disabled(existed ? value.c_str() : nullptr);
-    }
-private:
-    bool existed = false;
-    std::string value;
-};
-
-ov::CompiledModel compile(ov::Core& core, bool disable, bool matching = true) {
-    DisableMegakernel scoped_disable(disable);
-    setenv("OV_MEGAKERNEL_PACKAGE", MEGAKERNEL_TEST_PACKAGE_DIR, 1);
-    return core.compile_model(make_model(matching), "GPU", ov::hint::inference_precision(ov::element::f32));
-}
-
+// Compiles the test package with ov_megakernel_compiler and imports the blob.
 // The test runtime clamps the sum from below with the single f32 stored in weights.bin.
-void write_weights(float threshold) {
-    std::ofstream file(std::string(MEGAKERNEL_TEST_PACKAGE_DIR) + "/weights.bin", std::ios::binary);
-    file.write(reinterpret_cast<const char*>(&threshold), sizeof(threshold));
-    file.close();
-    ASSERT_TRUE(file.good());
+ov::CompiledModel compile_package(ov::Core& core, float threshold) {
+    const std::string package = std::string(MEGAKERNEL_TEST_PACKAGE_DIR) + "_copy";
+    const std::string blob_path = package + ".blob";
+    std::filesystem::remove_all(package);
+    std::filesystem::copy(MEGAKERNEL_TEST_PACKAGE_DIR, package);
+    {
+        std::ofstream weights(package + "/weights.bin", std::ios::binary);
+        weights.write(reinterpret_cast<const char*>(&threshold), sizeof(threshold));
+    }
+    const std::string command = std::string(MEGAKERNEL_COMPILER) + " \"" + package + "\" \"" + blob_path + "\"";
+    const int status = std::system(command.c_str());
+    // The blob must not need the package it was compiled from.
+    std::filesystem::remove_all(package);
+    OPENVINO_ASSERT(status == 0, command, " failed");
+    std::ifstream blob(blob_path, std::ios::binary);
+    return core.import_model(blob, "GPU");
 }
 
 std::vector<float> infer(ov::CompiledModel& model, int iteration) {
@@ -85,10 +62,9 @@ std::vector<float> infer(ov::CompiledModel& model, int iteration) {
 }
 
 TEST(MegaKernelIntegration, MatchesUnfusedGpuAndRunsBackend) {
-    write_weights(0.0f);
     ov::Core core;
-    auto baseline = compile(core, true);
-    auto fused = compile(core, false);
+    auto baseline = core.compile_model(make_reference_model(), "GPU", ov::hint::inference_precision(ov::element::f32));
+    auto fused = compile_package(core, 0.0f);
     for (int iteration = 0; iteration < 3; ++iteration) {
         auto expected = infer(baseline, iteration);
         auto actual = infer(fused, iteration);
@@ -102,13 +78,26 @@ TEST(MegaKernelIntegration, MatchesUnfusedGpuAndRunsBackend) {
 }
 
 TEST(MegaKernelIntegration, UsesPackageWeights) {
-    write_weights(3.0f);
     ov::Core core;
-    auto fused = compile(core, false);
+    auto fused = compile_package(core, 3.0f);
     const auto actual = infer(fused, 0);
     ASSERT_EQ(actual.size(), 32u);
     for (size_t index = 0; index < actual.size(); ++index) {
         const auto sum = static_cast<int>(index) - 16 + static_cast<int>(index % 5) - 2;
         EXPECT_FLOAT_EQ(actual[index], std::max(3.0f, static_cast<float>(sum))) << "index " << index;
+    }
+}
+
+TEST(MegaKernelIntegration, HasManifestInputsAndOutputs) {
+    ov::Core core;
+    auto model = compile_package(core, 0.0f);
+    ASSERT_EQ(model.inputs().size(), 2u);
+    ASSERT_EQ(model.outputs().size(), 1u);
+    EXPECT_EQ(model.input(0).get_any_name(), "test_megakernel_add:0");
+    EXPECT_EQ(model.input(1).get_any_name(), "test_megakernel_add:1");
+    EXPECT_EQ(model.output().get_any_name(), "test_megakernel_relu:0");
+    for (const auto& port : {model.input(0), model.input(1), model.output()}) {
+        EXPECT_EQ(port.get_element_type(), ov::element::f32);
+        EXPECT_EQ(port.get_shape(), (ov::Shape{1, 1, 1, 32}));
     }
 }

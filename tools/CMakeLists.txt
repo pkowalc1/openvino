@@ -12,3 +12,7 @@ if(ENABLE_PYTHON)
     # OpenVino Conversion Tool
     add_subdirectory(ovc)
 endif()
+
+if(ENABLE_GPU_MEGAKERNEL AND TARGET openvino_intel_gpu_plugin)
+    add_subdirectory(megakernel)
+endif()

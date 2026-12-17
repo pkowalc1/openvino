@@ -11,8 +11,8 @@ cmake --build build-megakernel-test --target ov_megakernel_integration_test --pa
 ctest --test-dir build-megakernel-test -R '^ov_megakernel_integration_test$' --output-on-failure
 ```
 
-The build assembles a megakernel package next to the test executable, in `megakernel_test_packages/megakernel_test_lib`: `manifest.json` (which graph ports become the inputs and outputs of the fused op), `libmegakernel.so` (the runtime) and `weights.bin` (written by the test). The GPU plugin reads the package named by `OV_MEGAKERNEL_PACKAGE`, fuses the described subgraph into one MegaKernel op, loads the library with `dlopen` and uploads the weights to the GPU.
+The build assembles a megakernel package next to the test executable, in `megakernel_test_packages/megakernel_test_lib`: `manifest.json` (the inputs and outputs of the megakernel) and `libmegakernel.so` (the runtime). The test adds `weights.bin` to a copy of the package, compiles the copy into a blob with `ov_megakernel_compiler` (`tools/megakernel`), deletes the copy and loads the blob with `ov::Core::import_model`. The blob holds one MegaKernel op that carries the library and the weights; the GPU plugin loads the library from memory (`memfd_create` and `dlopen`) and keeps the weights on the GPU.
 
-The test needs an Intel OpenCL GPU with USM support. It compares a fused Add/Relu against the same GPU graph with megakernel disabled and checks that the test runtime executed with the package weights.
+The test needs an Intel OpenCL GPU with USM support. It compares the imported megakernel against an Add/Relu graph on the same GPU and checks that the test runtime executed with the package weights and that the model has the inputs and outputs of the manifest.
 
 The Ubuntu 24.04 GitHub Actions workflow builds this configuration separately and runs the integration test on an Intel GPU runner when GPU tests are affected.

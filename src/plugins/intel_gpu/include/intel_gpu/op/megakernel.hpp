@@ -32,7 +32,7 @@ struct MegaKernelOutput {
 };
 
 /// Everything model-specific about a MegaKernel op, read from the megakernel package.
-/// `params` holds the package directory path.
+/// `params` holds the content of the package libmegakernel.so. The last input of the op is the content of the package weights.bin.
 struct MegaKernelAttrs {
     std::vector<MegaKernelOutput> outputs;
     std::vector<uint8_t> params;
