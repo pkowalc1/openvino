@@ -30,15 +30,18 @@ std::shared_ptr<ov::Model> make_reference_model() {
 // Compiles the test package with ov_megakernel_compiler and imports the blob.
 // The test runtime clamps the sum from below with the single f32 stored in weights.bin.
 ov::CompiledModel compile_package(ov::Core& core, float threshold) {
-    const std::string package = std::string(MEGAKERNEL_TEST_PACKAGE_DIR) + "_copy";
-    const std::string blob_path = package + ".blob";
+    const std::filesystem::path package_dir(MEGAKERNEL_TEST_PACKAGE_DIR);
+    const auto test_packages_dir = package_dir.parent_path();
+    const auto package = test_packages_dir / (package_dir.filename().string() + "_copy");
+    const auto blob_path = package_dir / (package_dir.filename().string() + ".blob");
     std::filesystem::remove_all(package);
     std::filesystem::copy(MEGAKERNEL_TEST_PACKAGE_DIR, package);
     {
-        std::ofstream weights(package + "/weights.bin", std::ios::binary);
+        std::ofstream weights(package / "weights.bin", std::ios::binary);
         weights.write(reinterpret_cast<const char*>(&threshold), sizeof(threshold));
     }
-    const std::string command = std::string(MEGAKERNEL_COMPILER) + " \"" + package + "\" \"" + blob_path + "\"";
+    const std::string command = std::string(MEGAKERNEL_COMPILER) + " \"" + package.string() + "\" \"" +
+                                blob_path.string() + "\"";
     const int status = std::system(command.c_str());
     // The blob must not need the package it was compiled from.
     std::filesystem::remove_all(package);
